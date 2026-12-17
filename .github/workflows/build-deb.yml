@@ -260,12 +260,20 @@ jobs:
           gpg --list-keys
           echo "Fingerprint: ${{ steps.import_gpg.outputs.fingerprint }}"
 
-      - name: Download all .deb releases
+      - name: Download .deb files of the newest releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GitHub Pages sites are limited to 1 GB and each .deb is ~170 MB, so the APT
+          # repo keeps only the newest versions; older ones stay in GitHub Releases.
+          # apt upgrade always goes to the newest version anyway.
+          KEEP_VERSIONS: 3
         run: |
           mkdir -p _site/pool/main
-          gh release list --repo "${{ github.repository }}" --limit 100 --json tagName -q '.[].tagName' | while read -r tag; do
+          # Picked by version number, not by date: a forced rebuild of an old tag is newer by date.
+          gh release list --repo "${{ github.repository }}" --limit 1000 --exclude-drafts --exclude-pre-releases \
+              --json tagName -q '.[].tagName' \
+            | sort -V | tail -n "$KEEP_VERSIONS" | while read -r tag; do
+            echo "Including $tag"
             gh release download "$tag" \
               --repo "${{ github.repository }}" \
               --pattern "*.deb" \
