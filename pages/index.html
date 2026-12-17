@@ -373,7 +373,7 @@
                     <span class="code-label">terminal</span>
                     <button class="copy-btn" onclick="copy(this, 'step1')">Copy</button>
                 </div>
-                <pre><code id="step1">wget -qO- REPO_URL/public.asc | sudo tee /etc/apt/keyrings/orca-slicer.asc >/dev/null</code></pre>
+                <pre><code id="step1">wget -qO- REPO_URL/public.asc | sudo gpg --dearmor -o /etc/apt/keyrings/orca-slicer.gpg</code></pre>
             </div>
         </div>
 
@@ -384,7 +384,7 @@
                     <span class="code-label">terminal</span>
                     <button class="copy-btn" onclick="copy(this, 'step2')">Copy</button>
                 </div>
-                <pre><code id="step2">echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/orca-slicer.asc] REPO_URL stable main" | sudo tee /etc/apt/sources.list.d/orca-slicer.list >/dev/null</code></pre>
+                <pre><code id="step2">echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/orca-slicer.gpg] REPO_URL stable main" | sudo tee /etc/apt/sources.list.d/orca-slicer.list >/dev/null</code></pre>
             </div>
         </div>
 
@@ -423,7 +423,7 @@
         </div>
         <pre><code id="uninstall">sudo apt remove orcaslicer
 sudo rm /etc/apt/sources.list.d/orca-slicer.list
-sudo rm /etc/apt/keyrings/orca-slicer.asc</code></pre>
+sudo rm /etc/apt/keyrings/orca-slicer.gpg</code></pre>
     </div>
 
     <div class="footer">

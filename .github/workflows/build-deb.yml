@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: "30 6 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if a release for the latest tag already exists (replaces it)"
+        type: boolean
+        default: false
+      revision:
+        description: "Debian revision (package version becomes <upstream>-<revision>); bump it when rebuilding"
+        type: string
+        default: "1"
 
 permissions:
   contents: write
@@ -41,7 +50,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view "${{ steps.upstream.outputs.tag }}" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+          TAG="${{ steps.upstream.outputs.tag }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1 && [ "${{ inputs.force }}" = "true" ]; then
+            echo "Force rebuild: deleting existing release $TAG"
+            gh release delete "$TAG" --repo "${{ github.repository }}" --cleanup-tag --yes
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "Release ${{ steps.upstream.outputs.tag }} already exists, skipping."
           else
@@ -77,7 +91,8 @@ jobs:
         if: steps.check.outputs.exists == 'false'
         run: |
           VERSION="${{ steps.upstream.outputs.version }}"
-          PKG_ROOT="orcaslicer_${VERSION}_amd64"
+          DEB_VERSION="${VERSION}-${{ inputs.revision || '1' }}"
+          PKG_ROOT="orcaslicer_${DEB_VERSION}_amd64"
 
           mkdir -p "${PKG_ROOT}/DEBIAN"
           mkdir -p "${PKG_ROOT}/opt/OrcaSlicer"
@@ -85,9 +100,18 @@ jobs:
           mkdir -p "${PKG_ROOT}/usr/share/icons/hicolor/256x256/apps"
           mkdir -p "${PKG_ROOT}/usr/bin"
 
-          # /opt/OrcaSlicer/ — only app binaries and resources
-          cp -a squashfs-root/bin "${PKG_ROOT}/opt/OrcaSlicer/"
-          cp -a squashfs-root/resources "${PKG_ROOT}/opt/OrcaSlicer/"
+          # /opt/OrcaSlicer/ — full AppDir layout (bin, lib with bundled runtime
+          # such as FFmpeg 7 / Python, libexec helpers, resources, AppRun).
+          # Everything except usr/ (installed to real /usr below) and top-level
+          # icon/desktop files.
+          for item in squashfs-root/*; do
+            name=$(basename "$item")
+            case "$name" in
+              usr|*.desktop|*.png|.DirIcon) ;;
+              *) cp -a "$item" "${PKG_ROOT}/opt/OrcaSlicer/" ;;
+            esac
+          done
+          test -x "${PKG_ROOT}/opt/OrcaSlicer/AppRun"
 
           # usr/ from AppImage → real /usr/ (icons etc.)
           cp -a squashfs-root/usr/* "${PKG_ROOT}/usr/"
@@ -95,32 +119,12 @@ jobs:
           # Icon → also to 256x256 with lowercase name
           cp squashfs-root/OrcaSlicer.png "${PKG_ROOT}/usr/share/icons/hicolor/256x256/apps/orcaslicer.png"
 
-          # /usr/bin/orca-slicer — adapted AppRun launcher
+          # /usr/bin/orca-slicer — delegate to upstream AppRun, which sets up
+          # LD_LIBRARY_PATH for lib/orca-runtime and the workarounds itself
           cat > "${PKG_ROOT}/usr/bin/orca-slicer" << 'EOFWRAPPER'
           #!/bin/bash
-          DIR="/opt/OrcaSlicer"
-          export LD_LIBRARY_PATH="$DIR/bin:$LD_LIBRARY_PATH"
-          export LC_ALL=C
-          if [ "$XDG_SESSION_TYPE" = "wayland" ] && [ "$ZINK_DISABLE_OVERRIDE" != "1" ]; then
-              if command -v glxinfo >/dev/null 2>&1; then
-                  RENDERER=$(glxinfo | grep "OpenGL renderer string:" | sed 's/.*: //')
-                  if echo "$RENDERER" | grep -qi "NVIDIA"; then
-                      if command -v nvidia-smi >/dev/null 2>&1; then
-                          DRIVER_VERSION=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1)
-                          DRIVER_MAJOR=$(echo "$DRIVER_VERSION" | cut -d. -f1)
-                          [ "$DRIVER_MAJOR" -gt 555 ] && ZINK_FORCE_OVERRIDE=1
-                      fi
-                      if [ "$ZINK_FORCE_OVERRIDE" = "1" ]; then
-                          export __GLX_VENDOR_LIBRARY_NAME=mesa
-                          export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
-                          export MESA_LOADER_DRIVER_OVERRIDE=zink
-                          export GALLIUM_DRIVER=zink
-                          export WEBKIT_DISABLE_DMABUF_RENDERER=1
-                      fi
-                  fi
-              fi
-          fi
-          exec "$DIR/bin/orca-slicer" "$@"
+          export APPDIR="/opt/OrcaSlicer"
+          exec "$APPDIR/AppRun" "$@"
           EOFWRAPPER
           sed -i 's/^          //' "${PKG_ROOT}/usr/bin/orca-slicer"
           chmod 755 "${PKG_ROOT}/usr/bin/orca-slicer"
@@ -147,12 +151,12 @@ jobs:
           # DEBIAN/control
           cat > "${PKG_ROOT}/DEBIAN/control" << EOFCONTROL
           Package: orcaslicer
-          Version: ${VERSION}
+          Version: ${DEB_VERSION}
           Section: graphics
           Priority: optional
           Architecture: amd64
           Installed-Size: ${INSTALLED_SIZE}
-          Depends: libgtk-3-0, libgl1, libegl1, libglib2.0-0, libwebkit2gtk-4.1-0, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libsecret-1-0
+          Depends: libgtk-3-0, libgl1, libopengl0, libegl1, libglib2.0-0, libwebkit2gtk-4.1-0, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libsecret-1-0
           Maintainer: OrcaSlicer-deb <orcaslicer-deb@users.noreply.github.com>
           Homepage: https://github.com/OrcaSlicer/OrcaSlicer
           Description: OrcaSlicer - G-code generator for 3D printers
@@ -183,6 +187,20 @@ jobs:
           echo "deb_file=${DEB_FILE}" >> "$GITHUB_ENV"
           echo "Built: ${DEB_FILE} ($(du -h ${DEB_FILE} | cut -f1))"
 
+      - name: Smoke test — install .deb and check shared libraries
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "./${deb_file}"
+          MISSING=$(LD_LIBRARY_PATH=/opt/OrcaSlicer/lib/orca-runtime:/opt/OrcaSlicer/bin \
+            ldd /opt/OrcaSlicer/bin/orca-slicer | grep "not found" || true)
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing shared libraries:"
+            echo "$MISSING"
+            exit 1
+          fi
+          echo "All shared libraries resolved."
+
       - name: Create GitHub Release
         if: steps.check.outputs.exists == 'false'
         env:
@@ -200,7 +218,7 @@ jobs:
 
           ### Installation
           \`\`\`bash
-          sudo dpkg -i orcaslicer_${VERSION}_amd64.deb
+          sudo dpkg -i ${deb_file}
           sudo apt-get install -f  # install missing dependencies if needed
           \`\`\`
 
@@ -303,8 +321,8 @@ jobs:
           #!/bin/bash
           set -e
           echo "Adding OrcaSlicer APT repository..."
-          wget -qO- "${REPO_URL}/public.asc" | sudo tee /etc/apt/keyrings/orca-slicer.asc >/dev/null
-          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/orca-slicer.asc] ${REPO_URL} stable main" | sudo tee /etc/apt/sources.list.d/orca-slicer.list >/dev/null
+          wget -qO- "${REPO_URL}/public.asc" | sudo gpg --dearmor -o /etc/apt/keyrings/orca-slicer.gpg
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/orca-slicer.gpg] ${REPO_URL} stable main" | sudo tee /etc/apt/sources.list.d/orca-slicer.list >/dev/null
           sudo apt-get update
           echo ""
           echo "Done! Now install with: sudo apt install orcaslicer"
